@@ -7,8 +7,6 @@ using PeerNet.Node.Messaging;
 using PeerNet.Node.Storage;
 using PeerNet.Node.Transport;
 using System.Net;
-using System.Net.NetworkInformation;
-using System.Net.Sockets;
 
 namespace PeerNet.Node;
 
@@ -29,7 +27,7 @@ public class PeerNetNode : BackgroundService
     private readonly Outbox _outbox;
     private readonly ILedgerWorkflow _ledgerWorkflow;
 
-    public IPAddress HostAddress { get; set; }
+    public IPAddress HostAddress { get; }
 
     public Guid NodeId => _identity.NodeId;
 
@@ -43,7 +41,8 @@ public class PeerNetNode : BackgroundService
         ILogger<PeerNetNode> logger,
         ILedgerWorkflow ledgerWorkflow,
         FileIntegrityChecker fileChecker,
-        Outbox outbox)
+        Outbox outbox,
+        NetworkOptions networkOptions)
     {
         _peerNetServer = peerNetServer;
         _eventBus = eventBus;
@@ -56,27 +55,36 @@ public class PeerNetNode : BackgroundService
         _fileChecker = fileChecker;
         _outbox = outbox;
 
-        CalculateIpAddress();
+        HostAddress = ResolveListenAddress(networkOptions);
     }
 
-    private void CalculateIpAddress()
+    /// <summary>
+    /// By default the node listens on every interface rather than guessing one. A machine with two
+    /// interfaces on the same network is then reachable on whichever address a peer sees it on.
+    /// A configured interface or address pins the node to that one interface instead.
+    /// </summary>
+    private static IPAddress ResolveListenAddress(NetworkOptions options)
     {
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                continue;
+        var configured = options.ListenAddress;
+        var hasInterface = !string.IsNullOrWhiteSpace(options.Interface);
 
-            foreach (var unicast in nic.GetIPProperties()
-                .UnicastAddresses
-                .Where(x => x.PrefixLength == 24))
-            {
-                if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
-                    continue;
+        if (configured is not null && hasInterface)
+            throw new NetworkConfigurationException("Set either Network:Interface or Network:ListenAddress, not both");
 
-                HostAddress = unicast.Address;
-            }
-        }
+        if (hasInterface)
+            return LocalInterfaces.GetAddressOfInterface(options.Interface!);
+
+        if (configured is null)
+            return IPAddress.Any;
+
+        var local = LocalInterfaces.GetIPv4Addresses().Select(u => u.Address).ToList();
+
+        if (!local.Contains(configured))
+            throw new NetworkConfigurationException(
+                $"Network:ListenAddress {configured} is not assigned to an active network interface. " +
+                $"Available addresses: {string.Join(", ", local)}");
+
+        return configured;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

@@ -14,6 +14,17 @@ dropped peers are handled gracefully.
 By default a node uses TCP port 6969 for peer connections and UDP port 5000 for discovery, so allow
 both through the firewall.
 
+A node listens on every network interface, so machines with more than one adapter (even two on the
+same network) need no setup. To keep it to one adapter, e.g. off a VPN, pass its name or ID:
+
+```
+PeerNet.exe --interface Ethernet
+PeerNet.exe -i eth0
+```
+
+or set `Network:Interface` in `appsettings.json`. An unknown name stops startup and lists the
+available interfaces. `--listen-address <ip>` (`Network:ListenAddress`) pins to an address instead.
+
 ### Drop-in file sharing
 To share a file, place it in the node's `DropZone` folder. The node picks it up, sends it to every
 connected peer, and once the network has accepted it, moves it to `DropZone/Published`. If a file

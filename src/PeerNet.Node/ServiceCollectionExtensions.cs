@@ -16,7 +16,8 @@ public static class ServiceCollectionExtensions
 {
     public static IServiceCollection AddPeerNet(
         this IServiceCollection services,
-        Action<AttestationOptions>? configureAttestation = null)
+        Action<AttestationOptions>? configureAttestation = null,
+        Action<NetworkOptions>? configureNetwork = null)
     {
         // Persisted key, so the NodeId survives restarts; resolved before anything can read it
         services.AddSingleton(NodeIdentity.LoadOrCreate(NodePaths.PublicKey, NodePaths.PrivateKey));
@@ -29,6 +30,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ILedgerService, LedgerService>();
 
         // Transport
+        var networkOptions = new NetworkOptions();
+        configureNetwork?.Invoke(networkOptions);
+        services.AddSingleton(networkOptions);
+
         services.AddSingleton<IPeerFactory, PeerFactory>();
         services.AddSingleton<IPeerConnector, PeerConnector>();
         services.AddSingleton<ITcpServer, TcpServer>();

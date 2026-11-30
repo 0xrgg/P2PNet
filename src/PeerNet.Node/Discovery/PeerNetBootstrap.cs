@@ -4,7 +4,6 @@ using PeerNet.Node.Transport;
 using PeerNet.Protocol.Messages.Discovery;
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -23,16 +22,16 @@ public class PeerNetBootstrap : IPeerNetBootstrap
     }
 
     private readonly ConcurrentDictionary<IPAddress, DateTime> _knownPeers = new();
-    private IPAddress PeerAddress { get; set; }
+    private IPAddress _listenAddress = IPAddress.Any;
 
     private UdpClient UdpClient { get; set; }
 
-    public async Task StartDiscovery(IPAddress peerAddress, Guid nodeId, CancellationToken cancellationToken)
+    public async Task StartDiscovery(IPAddress listenAddress, Guid nodeId, CancellationToken cancellationToken)
     {
         UdpClient = new UdpClient(new IPEndPoint(IPAddress.Any, 5000));
         _logger.LogInformation(LogEvents.Setup, "Discovery listening on UDP port {Port}", 5000);
 
-        PeerAddress = peerAddress;
+        _listenAddress = listenAddress;
         UdpClient.EnableBroadcast = true;
 
         // Listen for announcements indefinitely in the background
@@ -51,10 +50,6 @@ public class PeerNetBootstrap : IPeerNetBootstrap
             try
             {
                 var result = await udp.ReceiveAsync(cancellationToken);
-                var address = result.RemoteEndPoint.Address;
-
-                if (address.Equals(PeerAddress))
-                    continue;
 
                 UdpFrame? frame;
                 try
@@ -66,20 +61,27 @@ public class PeerNetBootstrap : IPeerNetBootstrap
                     continue;
                 }
 
-                if (frame is null)
+                // Filter out frames sent out by this node on the same network range 
+                // (eg. if listening on 2 interfaces on the same LAN)
+                if (frame is null || frame.NodeId == nodeId)
                     continue;
 
                 switch (frame.Protocol)
                 {
                     case UdpProtocol.PeerDiscover:
                         {
-                            var response = new UdpFrame { Protocol = UdpProtocol.PeerAnnounce, NodeId = nodeId };
+                            var response = new UdpFrame { Protocol = UdpProtocol.PeerAnnounce, NodeId = nodeId, Address = AdvertisedAddress };
                             byte[] data = JsonSerializer.SerializeToUtf8Bytes(response);
                             await udp.SendAsync(data, result.RemoteEndPoint, cancellationToken);
                             break;
                         }
                     case UdpProtocol.PeerAnnounce:
                         {
+                            // A pinned peer tells us where it listens; otherwise any of its addresses will do
+                            var address = IPAddress.TryParse(frame.Address, out var advertised)
+                                ? advertised
+                                : result.RemoteEndPoint.Address;
+
                             if (_knownPeers.TryAdd(address, DateTime.UtcNow))
                             {
                                 _logger.LogInformation(LogEvents.Network, "Discovered node {NodeId} at {Address}", frame.NodeId, address);
@@ -102,46 +104,45 @@ public class PeerNetBootstrap : IPeerNetBootstrap
         }
     }
 
+    private string? AdvertisedAddress =>
+        _listenAddress.Equals(IPAddress.Any) ? null : _listenAddress.ToString();
+
     private async Task BroadcastPeernetDiscovery(UdpClient udp, Guid nodeId)
     {
+        var discoverFrame = JsonSerializer.SerializeToUtf8Bytes(
+            new UdpFrame { Protocol = UdpProtocol.PeerDiscover, NodeId = nodeId });
+
         for (int broadcastRequest = 0; broadcastRequest < 5; broadcastRequest++)
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (var broadcast in GetBroadcastAddresses())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                    continue;
+                var destination = new IPEndPoint(broadcast, 5000);
 
-                foreach (var unicast in nic.GetIPProperties()
-                    .UnicastAddresses
-                    .Where(x => x.PrefixLength == 24))
+                try
                 {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
-                        continue;
-
-                    var ip = unicast.Address.GetAddressBytes();
-                    var mask = unicast.IPv4Mask.GetAddressBytes();
-                    var broadcast = new byte[4];
-
-                    for (int i = 0; i < 4; i++)
-                        broadcast[i] = (byte)(ip[i] | ~mask[i]);
-
-                    var destination = new IPEndPoint(new IPAddress(broadcast), 5000);
-
-                    try
-                    {
-                        var discoverFrame = new UdpFrame { Protocol = UdpProtocol.PeerDiscover, NodeId = nodeId };
-                        await udp.SendAsync(JsonSerializer.SerializeToUtf8Bytes(discoverFrame), destination);
-                        _logger.LogDebug(LogEvents.Network, "Discovery broadcast sent to {Destination}", destination);
-                    }
-                    catch (SocketException ex)
-                    {
-                        _logger.LogWarning(LogEvents.Network, "Discovery broadcast to {Destination} failed: {Reason}", destination, ex.Message);
-                    }
+                    await udp.SendAsync(discoverFrame, destination);
+                    _logger.LogDebug(LogEvents.Network, "Discovery broadcast sent to {Destination}", destination);
+                }
+                catch (SocketException ex)
+                {
+                    _logger.LogWarning(LogEvents.Network, "Discovery broadcast to {Destination} failed: {Reason}", destination, ex.Message);
                 }
             }
 
             await Task.Delay(1000);
         }
+    }
+
+    /// <summary>
+    /// One broadcast per subnet: two interfaces on the same network share a broadcast address, so it
+    /// is sent once. When pinned, only the subnet of the pinned interface is used.
+    /// </summary>
+    private IEnumerable<IPAddress> GetBroadcastAddresses()
+    {
+        return LocalInterfaces.GetIPv4Addresses()
+            .Where(u => _listenAddress.Equals(IPAddress.Any) || u.Address.Equals(_listenAddress))
+            .Where(u => u.PrefixLength is > 0 and < 31)
+            .Select(u => LocalInterfaces.GetBroadcastAddress(u.Address, u.PrefixLength))
+            .Distinct();
     }
 }
